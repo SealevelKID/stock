@@ -111,8 +111,15 @@ jobs:
         run: |
           # 提取 GitHub Actions 的專屬日誌連結
           ERROR_LOG_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          
-          # 將連結一併發送至 Telegram
-          curl -s -X POST https://api.telegram.org/bot${{ env.TELEGRAM_BOT_TOKEN }}/sendMessage \
-          -d chat_id=${{ env.TELEGRAM_CHAT_ID }} \
-          -d text="🚨 警告：股票資料自動更新失敗！%0A%0A可能是遇到證交所維護或遭到阻擋。%0A👉 點此直接查看詳細報錯紀錄：%0A$ERROR_LOG_URL"
+
+                    if [ -f "abort_reason.txt" ]; then
+            REASON=$(cat abort_reason.txt)
+            MSG=$(printf "🚨 早期熔斷通知：股票財報資料異常！\n\n%s\n\n👉 點此直接查看詳細報錯紀錄：\n%s" "$REASON" "$ERROR_LOG_URL")
+          else
+            MSG=$(printf "🚨 警告：股票資料自動更新失敗！\n\n可能是遇到證交所維護或遭到阻擋。\n👉 點此直接查看詳細報錯紀錄：\n%s" "$ERROR_LOG_URL")
+          fi
+
+          # 使用 --data-urlencode 確保中文與換行符號安全送出
+          curl -s -X POST "https://api.telegram.org/bot${{ env.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+            -d "chat_id=${{ env.TELEGRAM_CHAT_ID }}" \
+            --data-urlencode "text=${MSG}"
