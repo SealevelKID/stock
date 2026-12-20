@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       part:
-        description: '執行模式 (all=一次全跑, 1=上半場, 2=下半場)'
+        description: '執行模式 (all=一次全跑, 1=上半場, 2=下半場, deploy-only=僅重新部署目前資料)'
         required: true
         default: 'all'
         type: choice
@@ -17,6 +17,7 @@ on:
           - all
           - '1'
           - '2'
+          - deploy-only
 
 permissions:
   contents: write
@@ -40,12 +41,14 @@ jobs:
         uses: actions/checkout@v5
 
       - name: 設定 Python 環境
+        if: github.event.inputs.part != 'deploy-only'
         uses: actions/setup-python@v6
         with:
           python-version: '3.10'
-          cache: 'pip' 
+          cache: 'pip'
 
       - name: 安裝相依套件
+        if: github.event.inputs.part != 'deploy-only'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
@@ -77,6 +80,7 @@ jobs:
           echo "🎯 本次執行模式為：PART=$PART"
 
       - name: 執行資料抓取與分析
+        if: steps.determine_part.outputs.part != 'deploy-only'
         run: |
           PART="${{ steps.determine_part.outputs.part }}"
           python fetch_and_analyze.py --part "$PART"
@@ -84,7 +88,20 @@ jobs:
             python gift_fetcher.py
           fi
 
+      - name: 備份本次抓取資料 (Artifact)
+        if: ${{ !cancelled() && steps.determine_part.outputs.part != 'deploy-only' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-data-backup-part-${{ steps.determine_part.outputs.part }}
+          path: |
+            stock_data.json
+            rejected_stocks.json
+            progress_temp.json
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: 自動提交更新資料
+        if: steps.determine_part.outputs.part != 'deploy-only'
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
@@ -96,9 +113,9 @@ jobs:
             echo "資料無變更，跳過 Commit"
           else
             git commit -m "📈 自動更新股票資料 (Part ${{ steps.determine_part.outputs.part }}): $(date +'%Y-%m-%d %H:%M')"
+            git pull --rebase --autostash
             git push
           fi
-
 
       - name: 部署至 GitHub Pages
         if: steps.determine_part.outputs.part != '1'
@@ -116,8 +133,9 @@ jobs:
           # 提取 GitHub Actions 的專屬日誌連結
           ERROR_LOG_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-                    if [ -f "abort_reason.txt" ]; then
+          if [ -f "abort_reason.txt" ]; then
             REASON=$(cat abort_reason.txt)
+
             MSG=$(printf "🚨 早期熔斷通知：股票財報資料異常！\n\n%s\n\n👉 點此直接查看詳細報錯紀錄：\n%s" "$REASON" "$ERROR_LOG_URL")
           else
             MSG=$(printf "🚨 警告：股票資料自動更新失敗！\n\n可能是遇到證交所維護或遭到阻擋。\n👉 點此直接查看詳細報錯紀錄：\n%s" "$ERROR_LOG_URL")
