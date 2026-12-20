@@ -2,9 +2,21 @@ name: Daily Stock Data Update
 
 on:
   schedule:
-    # 星期六中午 12 點 (12:00 TW) -> 星期六早上 4 點 (04:00 UTC)
+    # 星期六中午 12 點 (12:00 TW) -> 上半場 (Part 1)
     - cron: '0 4 * * 6'
+    # 星期日中午 12 點 (12:00 TW) -> 下半場 (Part 2)
+    - cron: '0 4 * * 0'
   workflow_dispatch:
+    inputs:
+      part:
+        description: '執行模式 (all=一次全跑, 1=上半場, 2=下半場)'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - '1'
+          - '2'
 
 permissions:
   contents: write
@@ -47,36 +59,52 @@ jobs:
           echo "⏳ 模擬人類作息，隨機等待 $WAIT_TIME 秒 (約 $WAIT_MINS 分鐘) 後再開始執行..."
           sleep $WAIT_TIME
 
+      - name: 決定執行場次 (週六=1 / 週日=2 / 手動自選)
+        id: determine_part
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            PART="${{ github.event.inputs.part }}"
+          else
+            # 取得台灣時間星期幾 (6=週六, 7=週日)
+            DOW=$(date +%u)
+            if [ "$DOW" == "6" ]; then
+              PART="1"
+            else
+              PART="2"
+            fi
+          fi
+          echo "part=$PART" >> $GITHUB_OUTPUT
+          echo "🎯 本次執行模式為：PART=$PART"
+
       - name: 執行資料抓取與分析
         run: |
-          python fetch_and_analyze.py
-          python gift_fetcher.py
+          PART="${{ steps.determine_part.outputs.part }}"
+          python fetch_and_analyze.py --part "$PART"
+          if [ "$PART" != "1" ]; then
+            python gift_fetcher.py
+          fi
 
       - name: 自動提交更新資料
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add stock_data.json rejected_stocks.json
+          git add -A stock_data.json rejected_stocks.json progress_temp.json
           if git diff --staged --quiet; then
             echo "資料無變更，跳過 Commit"
           else
-            git commit -m "📈 自動更新股票資料: $(date +'%Y-%m-%d %H:%M')"
+            git commit -m "📈 自動更新股票資料 (Part ${{ steps.determine_part.outputs.part }}): $(date +'%Y-%m-%d %H:%M')"
             git push
           fi
 
       - name: 部署至 GitHub Pages
-        uses: actions/upload-pages-artifact@v5   # 升級到 v5 完美對接 Node 24
+        if: steps.determine_part.outputs.part != '1'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: '.'
 
       - name: 發布部署
+        if: steps.determine_part.outputs.part != '1'
         uses: actions/deploy-pages@v5
-
-      - name: 發送 Telegram 通知
-        run: |
-          curl -s -X POST https://api.telegram.org/bot${{ env.TELEGRAM_BOT_TOKEN }}/sendMessage \
-          -d chat_id=${{ env.TELEGRAM_CHAT_ID }} \
-          -d text="✅ 股票資料已完成自動抓取與更新！"
 
       - name: 發送 Telegram 失敗通知與報錯連結
         if: failure()
