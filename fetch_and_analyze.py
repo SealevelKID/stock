@@ -189,55 +189,53 @@ def check_listing_years(ticker_obj, target_years=10):
 
 
 def get_eps_history(ticker_obj, years=5):
-    try:
-        financials = ticker_obj.financials
-        if financials.empty:
-            return None, False
+    financials = ticker_obj.financials
+    # 若財報為空，主動拋出例外，讓主迴圈的 max_retries 進行退避重試，而不是直接誤殺
+    if financials is None or financials.empty:
+        raise ValueError("Yahoo 財報回傳為空 (可能觸發限流或暫時無回應)")
 
-        if "Basic EPS" in financials.index:
-            eps_row = financials.loc["Basic EPS"]
-        elif "Diluted EPS" in financials.index:
-            eps_row = financials.loc["Diluted EPS"]
-        else:
-            return None, False
-
-        eps_data = eps_row.dropna().head(years).astype(float).tolist()
-        if not eps_data or len(eps_data) < 4:
-            return eps_data, False
-
-        eps_data.reverse()
-        profitable_years = sum(1 for eps in eps_data if eps is not None and eps > 0)
-        last_year_profitable = (eps_data[-1] is not None) and (eps_data[-1] > 0)
-        return eps_data, (profitable_years >= 4) and last_year_profitable
-    except Exception:
+    if "Basic EPS" in financials.index:
+        eps_row = financials.loc["Basic EPS"]
+    elif "Diluted EPS" in financials.index:
+        eps_row = financials.loc["Diluted EPS"]
+    else:
+        print(f"  ⚠️ [EPS Debug] 財報中找不到 EPS 欄位，現有欄位數: {len(financials.index)}")
         return None, False
 
+    eps_data = eps_row.dropna().head(years).astype(float).tolist()
+    if not eps_data or len(eps_data) < 4:
+        print(f"  ⚠️ [EPS Debug] 有效年報不足 4 年 (僅取得 {len(eps_data)} 年): {eps_data}")
+        return eps_data, False
 
-def calculate_beta_and_latest_price(symbol, target_ticker):
+    eps_data.reverse()
+    profitable_years = sum(1 for eps in eps_data if eps is not None and eps > 0)
+    last_year_profitable = (eps_data[-1] is not None) and (eps_data[-1] > 0)
+    return eps_data, (profitable_years >= 4) and last_year_profitable
+
+
+
+def calculate_beta_and_latest_price(hist_1y, twii_close):
     try:
-        end_date = datetime.now()
-        start_date = end_date - timedelta(days=365)
-        data = yf.download(
-            [symbol, "^TWII"],
-            start=start_date.strftime("%Y-%m-%d"),
-            end=end_date.strftime("%Y-%m-%d"),
-            progress=False,
-        )["Close"]
-        if data.empty or symbol not in data.columns or "^TWII" not in data.columns:
+        if hist_1y is None or hist_1y.empty or twii_close is None or twii_close.empty:
             return None, None
 
-        data = data.dropna()
+        stock_close = hist_1y["Close"].copy()
+        stock_close.index = pd.to_datetime(stock_close.index).tz_localize(None).normalize()
+
+        market_close = twii_close.copy()
+        market_close.index = pd.to_datetime(market_close.index).tz_localize(None).normalize()
+
+        data = pd.concat([stock_close.rename("stock"), market_close.rename("twii")], axis=1).dropna()
         returns = data.pct_change().dropna()
-        if returns.empty:
+        if len(returns) < 20:
             return None, None
 
-        cov_matrix = np.cov(returns[symbol], returns["^TWII"])
+        cov_matrix = np.cov(returns["stock"], returns["twii"])
         beta = cov_matrix[0, 1] / cov_matrix[1, 1]
-        latest_price = float(data[symbol].iloc[-1])
-        return round(beta, 4), round(latest_price, 2)
+        latest_price = float(data["stock"].iloc[-1])
+        return round(float(beta), 4), round(latest_price, 2)
     except Exception:
         return None, None
-
 
 def get_advanced_defense_stats(ticker_obj, eps_data, dividend_history):
     """
@@ -613,10 +611,7 @@ def check_news_risk(symbol, name):
         return "SAFE", "", f"https://tw.stock.yahoo.com/quote/{symbol}/news"
 
 
-def save_progress(filename, data):
-    # ==========================================
-    # 🛡️ 升級：防呆檢查 (Assertion)
-    # ==========================================
+def save_progress(filename, data, is_final=False):
     total_passed = (
         len(data.get("defensive_stocks", []))
         + len(data.get("growth_stocks", []))
@@ -624,14 +619,19 @@ def save_progress(filename, data):
     )
     processed_count = len(data.get("processed_symbols", []))
 
-    # 防護邏輯：如果系統已經處理了超過 100 檔股票，但「合格清單」卻是 0 檔
-    # 這極度不合理（代表 API 可能被擋或壞了），此時強制攔截，拒絕覆寫舊檔案！
-    if total_passed == 0 and processed_count > 100:
-        print(f"\n🚨 [防呆攔截] 系統已掃描 {processed_count} 檔，但合格數為 0！")
-        print("為保護您的舊資料不被空白覆蓋，本次操作拒絕存檔。")
-        return  # 直接退出函數，不執行下方的覆寫動作
+    # 中途自動存檔：只寫入暫存檔，絕不覆寫正式網站資料
+    if not is_final:
+        tmp_file = f"{filename}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+        return
 
-    # 原本的存檔邏輯保持不變
+    # 最終存檔防呆：全部跑完卻 0 檔合格，強制中止並回傳錯誤碼，保護舊檔且讓 Action 亮紅燈
+    if total_passed == 0 and processed_count > 20:
+        print(f"\n🚨 [防呆攔截] 系統已掃描 {processed_count} 檔，但合格數為 0！")
+        print("為保護您的舊資料不被空白覆蓋，本次拒絕存檔並回報失敗。")
+        sys.exit(1)
+
     data["last_update"] = datetime.now().strftime("%Y-%m-%d")
     with open(filename, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=4)
@@ -639,24 +639,31 @@ def save_progress(filename, data):
     with open("rejected_stocks.json", "w", encoding="utf-8") as f:
         json.dump(data.get("rejected_stocks", []), f, ensure_ascii=False, indent=4)
 
+    # 正式存檔成功後，順手清理暫存檔
+    tmp_file = f"{filename}.tmp"
+    if os.path.exists(tmp_file):
+        os.remove(tmp_file)
 
 def send_telegram_notification(message):
-    # 🚨 請將下方兩行引號內的文字，替換成你剛剛拿到的 Token 與 ID
-    TOKEN = "在這裡貼上你的_BOT_TOKEN"
-    CHAT_ID = "在這裡貼上你的_CHAT_ID"
+    # 🆕 直接讀取 GitHub Actions 傳入的環境變數，安全不外洩
+    TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+    if not TOKEN or not CHAT_ID:
+        print("⚠️ 未設定 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，略過發送通知。")
+        return
 
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     payload = {
         "chat_id": CHAT_ID,
         "text": message,
-        "parse_mode": "HTML",  # 支援簡單的粗體格式
+        "parse_mode": "HTML",
     }
     try:
-        # 使用 requests 發送，設定 10 秒 timeout 避免卡死
         requests.post(url, data=payload, timeout=10, verify=False)
+        print("✅ Telegram 詳細戰報發送成功！")
     except Exception as e:
         print(f"⚠️ Telegram 通知發送失敗: {e}")
-
 
 def main():
     import time  # 確保有載入 time
@@ -667,7 +674,14 @@ def main():
     parser.add_argument(
         "--test", action="store_true", help="僅測試 0050 成分股以加速開發"
     )
+    parser.add_argument(
+        "--part",
+        choices=["all", "1", "2"],
+        default="all",
+        help="分天執行模式：1=上半場(週六), 2=下半場(週日), all=全部",
+    )
     args = parser.parse_args()
+
 
     print("啟動財務數據工程師腳本 (全台股嚴選資優生版 + 淘汰追蹤)...")
     schedule = get_all_tw_stocks()
@@ -689,12 +703,27 @@ def main():
         test_targets.update(notice_set)
         test_targets.update(disposal_dict.keys())
 
-        # 過濾出我們需要的測試名單
+       # 過濾出我們需要的測試名單
         schedule = {
             k: v for k, v in schedule.items() if k.split(".")[0] in test_targets
         }
 
+    # 🆕 記錄全市場總檔數，並預先抓取一次大盤指數供全場共用
+    full_market_total = len(schedule)
+    print("📈 正在預先下載台灣加權指數 (^TWII) 近一年資料...")
+    twii_hist = yf.Ticker("^TWII").history(period="1y")
+    twii_close = twii_hist["Close"] if not twii_hist.empty else None
+
+    # 🆕 分天模式切分：Part 1 只跑前半段；Part 2 接手跑完所有尚未處理的股票
+    if args.part == "1" and not args.test:
+        all_items = list(schedule.items())
+        mid = len(all_items) // 2
+        schedule = dict(all_items[:mid])
+        print(f"🌗 [分天模式 - 上半場] 本次將處理前半段共 {len(schedule)} / {full_market_total} 檔股票")
+
     output_filename = "stock_data.json"
+    temp_filename = "progress_temp.json"
+
 
     # 🆕 擴充 JSON 結構 (加上 warning_stocks)
     results = {
@@ -771,9 +800,22 @@ def main():
         except Exception as e:
             print(f"⚠️ 讀取存檔失敗 ({e})，將以全新進度開始。")
 
+    # 🆕 若為下半場 (Part 2)，載入上半場的 progress_temp.json 繼續接力
+    if args.part == "2" and os.path.exists(temp_filename):
+        print(f"📦 [分天模式 - 下半場] 發現上半場暫存檔 {temp_filename}，正在接力載入進度...")
+        try:
+            with open(temp_filename, "r", encoding="utf-8") as f:
+                temp_data = json.load(f)
+            results = temp_data
+            print(f"✅ 接力成功！上半場已處理 {len(results.get('processed_symbols', []))} 檔，繼續處理剩餘股票。")
+        except Exception as e:
+            print(f"⚠️ 讀取暫存檔失敗 ({e})，將從頭掃描全市場。")
+
     count = 0
     total = len(schedule)
     session_processed_count = 0
+    consecutive_failures = 0  # 🆕 追蹤連續抓取失敗次數
+
 
     try:
         for yf_symbol, name in schedule.items():
@@ -859,8 +901,9 @@ def main():
                         break
 
                     beta, latest_price = calculate_beta_and_latest_price(
-                        yf_symbol, ticker_obj
+                        hist_1y, twii_close
                     )
+
                     if beta is None:
                         reject_reason = "無法計算大盤連動 Beta 值"
                         fetch_success = True
@@ -1186,6 +1229,7 @@ def main():
 
             # 🆕 防崩潰優雅跳過：連錯3次直接登記為拒絕，並進入下一檔股票
             if not fetch_success:
+                consecutive_failures += 1
                 results["rejected_stocks"].append(
                     {
                         "symbol": code,
@@ -1195,7 +1239,17 @@ def main():
                 )
                 if code not in results["processed_symbols"]:
                     results["processed_symbols"].append(code)
+
+                # 🧊 連續 3 檔抓失敗，強制深度冷卻 3~5 分鐘
+                if consecutive_failures >= 3:
+                    cooldown = random.uniform(180, 300)
+                    print(f"\n🧊 [反爬蟲冷卻] 連續 {consecutive_failures} 檔抓取失敗，強制休息 {cooldown:.0f} 秒...")
+                    time.sleep(cooldown)
+                    consecutive_failures = 0
                 continue
+            else:
+                consecutive_failures = 0
+
 
             # --- 接下來是原本處理成功的邏輯 (保持原樣) ---
             if reject_reason:
@@ -1244,10 +1298,16 @@ def main():
                     f"\n💾 [系統提示] 已自動存檔進度... (總共已處理 {len(results['processed_symbols'])} 檔)"
                 )
 
-            # 💡 原本的成功抓取休眠 (防被鎖 IP 的節奏控制)
-            sleep_time_normal = random.uniform(1.5, 3.5)
-            print(f"  ⏳ 隨機休息 {sleep_time_normal:.1f} 秒，模仿人類操作節奏...")
-            time.sleep(sleep_time_normal)
+            # ☕ 每處理滿 100 檔，中場長休息 1~2 分鐘防封鎖
+            if session_processed_count % 100 == 0:
+                long_break = random.uniform(60, 120)
+                print(f"\n☕ [中場休息] 本次已處理 {session_processed_count} 檔，休息 {long_break:.0f} 秒後繼續...")
+                time.sleep(long_break)
+            else:
+                # 💡 原本的成功抓取休眠 (防被鎖 IP 的節奏控制)
+                sleep_time_normal = random.uniform(1.5, 3.5)
+                print(f"  ⏳ 隨機休息 {sleep_time_normal:.1f} 秒，模仿人類操作節奏...")
+                time.sleep(sleep_time_normal)
 
     except KeyboardInterrupt:
         print("\n\n🚨 [系統警告] 收到中斷指令 (Ctrl+C)，正在儲存最後進度...")
@@ -1281,36 +1341,59 @@ def main():
             # 寫入記憶，確保本月即使重複跑也不會再吵你
             results["last_0050_reminder_month"] = current_ym
 
-    # 💾 確保提醒的記憶欄位有被存入 JSON 中
-    save_progress(output_filename, results)
-
-    # 計算收錄與淘汰總數
-    total_passed = (
-        len(results["defensive_stocks"])
-        + len(results["growth_stocks"])
-        + len(results["financial_stocks"])
-    )
+    # 計算各類收錄、總處理與淘汰數
+    def_cnt = len(results["defensive_stocks"])
+    gro_cnt = len(results["growth_stocks"])
+    fin_cnt = len(results["financial_stocks"])
+    warn_cnt = len(results["warning_stocks"])
+    total_passed = def_cnt + gro_cnt + fin_cnt
     total_rejected = len(results["rejected_stocks"])
+    processed_total = len(results["processed_symbols"])
+
+    # 🌗 分流存檔：週六上半場只存暫存檔，不動正式網站資料
+    if args.part == "1" and not args.test:
+        with open(temp_filename, "w", encoding="utf-8") as f:
+            json.dump(results, f, ensure_ascii=False, indent=4)
+
+        print(f"\n🌗 [上半場完成] 已存檔至 {temp_filename}，共處理 {processed_total}/{full_market_total} 檔，目前過關 {total_passed} 檔。")
+        report_msg = (
+            f"🌗 <b>[週六上半場掃描完成]</b>\n"
+            f"📦 進度：共抓 {processed_total} / {full_market_total} 檔\n"
+            f"✅ 目前過關：{total_passed} 檔 (防禦 {def_cnt} / 成長 {gro_cnt} / 金融 {fin_cnt})\n"
+            f"⚠️ 警示觀察：{warn_cnt} 檔\n"
+            f"❌ 淘汰：{total_rejected} 檔\n"
+            f"⏱️ 耗時：{mins} 分 {secs} 秒\n"
+            f"💾 進度已暫存，等待週日下半場接力更新網頁！"
+        )
+        send_telegram_notification(report_msg)
+        return
+
+    # 🌕 週日下半場或全市場模式：執行最終防呆並正式覆寫
+    save_progress(output_filename, results, is_final=True)
+
+    # 正式存檔成功後，清理上半場暫存檔
+    if os.path.exists(temp_filename):
+        os.remove(temp_filename)
 
     print("\n" + "=" * 50)
     print("📊 [v2.0 執行統計報告]")
+    print(f"📦 本次進度：共抓 {processed_total} / {full_market_total} 檔")
     print(f"⏱️ 總耗時：{mins} 分 {secs} 秒")
-    print(f"✅ 成功收錄資優生總數：{total_passed} 檔")
+    print(f"✅ 成功收錄資優生總數：{total_passed} 檔 (防禦 {def_cnt} / 成長 {gro_cnt} / 金融 {fin_cnt})")
     print(f"❌ 因未達標而淘汰總數：{total_rejected} 檔")
-    print(f"💾 資料已匯出至 {output_filename} 以及 rejected_stocks.json")
     print("=" * 50)
 
-    # 組合通知訊息 (動態加上 reminder_text)
     report_msg = (
-        f"📊 <b>[股市掃描執行完畢]</b>\n"
-        f"⏱️ 總耗時：{mins} 分 {secs} 秒\n"
-        f"✅ 成功收錄資優生：{total_passed} 檔\n"
+        f"📊 <b>[本週股市掃描全數完成]</b>\n"
+        f"📦 總進度：共抓 {processed_total} / {full_market_total} 檔\n"
+        f"✅ 總過關數：{total_passed} 檔 (防禦 {def_cnt} / 成長 {gro_cnt} / 金融 {fin_cnt})\n"
+        f"⚠️ 警示觀察：{warn_cnt} 檔\n"
         f"❌ 淘汰總數：{total_rejected} 檔\n"
-        f"💾 檔案皆已安全存檔！"
+        f"⏱️ 本次耗時：{mins} 分 {secs} 秒\n"
+        f"💾 正式資料已更新並準備部署網頁！"
         f"{reminder_text}"
     )
     send_telegram_notification(report_msg)
-
 
 if __name__ == "__main__":
     main()
