@@ -202,10 +202,16 @@ def get_eps_history(ticker_obj, years=5):
         "Net Income",
         "Net Income Common Stockholders",
         "Net Income Continuous Operations",
+        "Net Income From Continuing Operation Net Minority Interest",
+        "Net Income Including Noncontrolling Interests",
     ]
     shares_aliases = [
         "Basic Average Shares",
         "Diluted Average Shares",
+    ]
+    bs_shares_aliases = [
+        "Ordinary Shares Number",
+        "Share Issued",
     ]
 
     tables = []
@@ -232,18 +238,46 @@ def get_eps_history(ticker_obj, years=5):
             break
         eps_row = None
 
-    # 備援：若無直接 EPS 欄位，嘗試以「淨利 ÷ 平均股數」推算
+    # 備援：若無直接 EPS 欄位，依序嘗試用「淨利 ÷ 損益表平均股數 / 資產負債表股數 / fast_info 流通股數」推算
     if eps_row is None:
         for tbl in tables:
             ni_row = _find_row(tbl, net_income_aliases)
+            if ni_row is None or ni_row.dropna().empty:
+                continue
+
+            # 備援 1：同張財報表的平均股數
             sh_row = _find_row(tbl, shares_aliases)
-            if ni_row is not None and sh_row is not None:
+            if sh_row is not None and not sh_row.dropna().empty:
                 valid_sh = sh_row.replace(0, np.nan)
                 calc_eps = (ni_row / valid_sh).dropna()
                 if not calc_eps.empty:
                     eps_row = calc_eps
-                    print("  ℹ️ [EPS 備援] 已改用 淨利÷股數 推算歷年 EPS")
+                    print("  ℹ️ [EPS 備援] 已改用 淨利÷平均股數 推算歷年 EPS")
                     break
+
+            # 備援 2：資產負債表的發行股數
+            bs = getattr(ticker_obj, "balance_sheet", None)
+            if bs is not None and not bs.empty:
+                bs_sh = _find_row(bs, bs_shares_aliases)
+                if bs_sh is not None and not bs_sh.dropna().empty:
+                    valid_sh = bs_sh.replace(0, np.nan)
+                    calc_eps = (ni_row / valid_sh).dropna()
+                    if not calc_eps.empty:
+                        eps_row = calc_eps
+                        print("  ℹ️ [EPS 備援] 已改用 淨利÷資產負債表股數 推算歷年 EPS")
+                        break
+
+            # 備援 3：fast_info 最新流通股數
+            try:
+                latest_shares = ticker_obj.fast_info.get("shares")
+                if latest_shares and latest_shares > 0:
+                    calc_eps = (ni_row / float(latest_shares)).dropna()
+                    if not calc_eps.empty:
+                        eps_row = calc_eps
+                        print("  ℹ️ [EPS 備援] 已改用 淨利÷最新流通股數 推算歷年 EPS")
+                        break
+            except Exception:
+                pass
 
     if eps_row is None:
         sample_cols = list(tables[0].index)[:8]
@@ -481,13 +515,13 @@ def get_dividend_stats(ticker_obj, symbol, latest_price):
                     if days_since_ex > 90:
                         fault_count_90d += 1
                     is_fast_fill = False  # 尚未填息就不算 fast fill
-        # 🆕 執行 5% 跌幅檢查：兩兩比對近三年的除息前股價
+        # 🆕 執行 15% 跌幅檢查：兩兩比對近三年的除息前股價
         if len(ex_dividend_prices) >= 2:
             for i in range(1, len(ex_dividend_prices)):
                 prev_year_price = ex_dividend_prices[i - 1]
                 curr_year_price = ex_dividend_prices[i]
-                # 若今年的價格低於去年的 95% (即跌幅超過 5%)
-                if curr_year_price < (prev_year_price * 0.95):
+                # 若今年的價格低於去年的 85% (即跌幅超過 15%)
+                if curr_year_price < (prev_year_price * 0.85):
                     is_price_dropping_severely = True
                     break
 
@@ -676,8 +710,24 @@ def save_progress(filename, data, is_final=False):
 
     # 最終存檔防呆：全部跑完卻 0 檔合格，強制中止並回傳錯誤碼，保護舊檔且讓 Action 亮紅燈
     if total_passed == 0 and processed_count > 20:
-        print(f"\n🚨 [防呆攔截] 系統已掃描 {processed_count} 檔，但合格數為 0！")
-        print("為保護您的舊資料不被空白覆蓋，本次拒絕存檔並回報失敗。")
+        from collections import Counter
+        import re
+
+        warn_cnt = len(data.get("warning_stocks", []))
+        print(f"\n🚨 [防呆攔截] 系統已掃描 {processed_count} 檔，但正式合格數為 0！(警示觀察股：{warn_cnt} 檔)")
+
+        reason_counts = Counter()
+        for item in data.get("rejected_stocks", []):
+            raw = item.get("reason", "未知原因")
+            # 將數字正規化，讓同類淘汰原因合併統計
+            normalized = re.sub(r"\d+(?:\.\d+)?", "X", raw)
+            reason_counts[normalized] += 1
+
+        print("\n📊 [淘汰原因排行榜 Top 8]")
+        for idx, (reason, cnt) in enumerate(reason_counts.most_common(8), 1):
+            print(f"  {idx}. {cnt} 檔 — {reason}")
+
+        print("\n為保護您的舊資料不被空白覆蓋，本次拒絕存檔並回報失敗。")
         sys.exit(1)
 
     data["last_update"] = datetime.now().strftime("%Y-%m-%d")
@@ -722,10 +772,11 @@ def apply_relaxation_if_needed(results, trigger_threshold=10, target_min=5):
     if original_count < trigger_threshold:
         # 嚴格順序：防禦型 -> 金融股 -> 成長型
         steps = [
-            ("defensive", "defensive_stocks", "防禦型：放寬年線限制"),
-            ("financial", "financial_stocks", "金融股：放寬股息波動限制"),
-            ("growth", "growth_stocks", "成長型：放寬均線多頭排列限制"),
+            ("defensive", "defensive_stocks", "防禦型：放寬均線限制"),
+            ("financial", "financial_stocks", "金融股：放寬均線或股息波動限制"),
+            ("growth", "growth_stocks", "成長型：放寬均線多頭限制"),
         ]
+
         existing_syms = _passed_symbols()
 
         for cand_key, target_cat, rule_desc in steps:
@@ -958,7 +1009,11 @@ def main():
     total = len(schedule)
     session_processed_count = 0
     consecutive_failures = 0  # 🆕 追蹤連續抓取失敗次數
-
+    consecutive_incomplete = 0  # 🆕 追蹤連續資料不完整次數 (超過 10 檔即熔斷)
+    INCOMPLETE_ABORT_THRESHOLD = 10
+    abort_reason_file = "abort_reason.txt"
+    if os.path.exists(abort_reason_file):
+        os.remove(abort_reason_file)
 
     try:
         for yf_symbol, name in schedule.items():
@@ -977,6 +1032,8 @@ def main():
             classified = False
             reject_reason = ""
             current_news_url = ""  # 🆕 新增：用來接住肇事新聞的連結
+            is_data_incomplete = False  # 🆕 本檔是否因財報缺資料被略過
+            eps_data_valid = False      # 🆕 本檔是否成功讀到完整財報 (用來歸零連續異常計數)
 
             # 🆕 網路請求退避策略 (Exponential Backoff)
             max_retries = 3
@@ -1036,6 +1093,11 @@ def main():
                         break
 
                     eps_data, is_profitable, eps_status = get_eps_history(ticker_obj, 5)
+                    if eps_status in ("NO_EPS_FIELD", "INSUFFICIENT_YEARS"):
+                        is_data_incomplete = True
+                    else:
+                        eps_data_valid = True
+
                     if not is_profitable:
                         if eps_status == "NO_EPS_FIELD":
                             reject_reason = "財報缺資料：Yahoo 財報找不到 EPS 欄位 (非確認虧損)"
@@ -1080,10 +1142,10 @@ def main():
                         fetch_success = True
                         break
 
-                    # 🚨 執行 5% 跌幅淘汰攔截
+                    # 🚨 執行 15% 跌幅淘汰攔截
                     if is_price_dropping_severely:
                         reject_reason = (
-                            "殖利率陷阱：近三年內，除息前股價較前一年下跌超過 5%"
+                            "殖利率陷阱：近三年內，除息前股價較前一年下跌超過 15%"
                         )
                         fetch_success = True
                         break
@@ -1297,14 +1359,14 @@ def main():
 
 
                     # ==========================================
-                    # 🛑 全域攔截網：短中期趨勢走弱 (不接刀機制)
+                    # 🛑 短中期趨勢檢查 (改為旗標，一般標準照常淘汰，但保留給放寬候選池)
                     # ==========================================
-                    # 在進入分類前，若最新股價同時跌破月線與季線，直接判定淘汰
-                    if ma_20 is not None and ma_60 is not None:
-                        if latest_price < ma_20 and latest_price < ma_60:
-                            reject_reason = "短中期趨勢走弱 (股價跌破月線與季線)"
-                            fetch_success = True
-                            break
+                    is_short_mid_weak = bool(
+                        ma_20 is not None
+                        and ma_60 is not None
+                        and latest_price < ma_20
+                        and latest_price < ma_60
+                    )
 
                     # ==========================================
                     # 🚀 分類與攔截網：合格的好股票，若被警示則獨立存放
@@ -1317,9 +1379,13 @@ def main():
 
                     # 1. 防禦型判定
                     if beta < 0.8 and dividend_yield > 4.0 and not has_volatility:
-                        # 防禦型：股價不可嚴重跌破年線 (容許 5% 誤差)
-                        if ma_240 and latest_price < (ma_240 * 0.95):
-                            reject_reason = "長線趨勢走弱 (股價跌破年線)"
+                        # 防禦型：不可短中期走弱或嚴重跌破年線 (容許 5% 誤差)
+                        if is_short_mid_weak or (ma_240 and latest_price < (ma_240 * 0.95)):
+                            reject_reason = (
+                                "短中期趨勢走弱 (股價跌破月線與季線)"
+                                if is_short_mid_weak
+                                else "長線趨勢走弱 (股價跌破年線)"
+                            )
                             if not warning_status:
                                 cand_pool["defensive"].append(stock_info.copy())
                         else:
@@ -1339,11 +1405,15 @@ def main():
                     )
 
                     if 0.8 <= beta <= 1.5 and is_eps_growing:
-                        # 成長型：均線需多頭排列 (價格 > 半年線 > 年線)
-                        if ma_120 and ma_240 and not (latest_price > ma_120 > ma_240):
-                            if not classified:  # 避免覆寫已被分類為抗跌的狀態
+                        # 成長型：不可短中期走弱，且均線需多頭排列 (價格 > 半年線 > 年線)
+                        if is_short_mid_weak or (
+                            ma_120 and ma_240 and not (latest_price > ma_120 > ma_240)
+                        ):
+                            if not classified:
                                 reject_reason = (
-                                    "趨勢未達成長股動能標準 (均線未呈多頭排列)"
+                                    "短中期趨勢走弱 (股價跌破月線與季線)"
+                                    if is_short_mid_weak
+                                    else "趨勢未達成長股動能標準 (均線未呈多頭排列)"
                                 )
                             if not warning_status:
                                 cand_pool["growth"].append(stock_info.copy())
@@ -1358,9 +1428,13 @@ def main():
 
                     # 3. 金融股判定
                     if is_financial_holding:
-                        if has_volatility:
+                        if is_short_mid_weak or has_volatility:
                             if not classified:
-                                reject_reason = "股息發放不穩定（波動過大或曾中斷）"
+                                reject_reason = (
+                                    "短中期趨勢走弱 (股價跌破月線與季線)"
+                                    if is_short_mid_weak
+                                    else "股息發放不穩定（波動過大或曾中斷）"
+                                )
                             if not warning_status:
                                 cand_pool["financial"].append(stock_info.copy())
                         else:
@@ -1372,11 +1446,15 @@ def main():
                             else:
                                 results["financial_stocks"].append(stock_info)
 
-
                     # 4. 未分類處理
                     if not classified:
                         if not reject_reason:
-                            reject_reason = "處於模糊地帶：未符合四大名單的入選資格"
+                            reject_reason = (
+                                "短中期趨勢走弱 (股價跌破月線與季線)"
+                                if is_short_mid_weak
+                                else "處於模糊地帶：未符合四大名單的入選資格"
+                            )
+
 
                     # 順利完成所有 API 抓取與判定
                     fetch_success = True
@@ -1395,9 +1473,10 @@ def main():
                             f"  ❌ ⚠️ [{code}] 連續抓取失敗 {max_retries} 次，已優雅跳過該檔股票！"
                         )
 
-            # 🆕 防崩潰優雅跳過：連錯3次直接登記為拒絕，並進入下一檔股票
+            # 🆕 防崩潰優雅跳過與早期熔斷檢查
             if not fetch_success:
                 consecutive_failures += 1
+                consecutive_incomplete += 1
                 results["rejected_stocks"].append(
                     {
                         "symbol": code,
@@ -1408,6 +1487,13 @@ def main():
                 if code not in results["processed_symbols"]:
                     results["processed_symbols"].append(code)
 
+                if consecutive_incomplete > INCOMPLETE_ABORT_THRESHOLD:
+                    msg = f"開頭／連續已超過 {INCOMPLETE_ABORT_THRESHOLD} 檔股票無法讀取完整財報或連線失敗（最後一檔：{code} {name}），已提前中止掃描以保護舊資料。"
+                    print(f"\n🚨 [早期熔斷] {msg}")
+                    with open(abort_reason_file, "w", encoding="utf-8") as f:
+                        f.write(msg)
+                    sys.exit(2)
+
                 # 🧊 連續 3 檔抓失敗，強制深度冷卻 3~5 分鐘
                 if consecutive_failures >= 3:
                     cooldown = random.uniform(180, 300)
@@ -1417,7 +1503,16 @@ def main():
                 continue
             else:
                 consecutive_failures = 0
-
+                if is_data_incomplete:
+                    consecutive_incomplete += 1
+                    if consecutive_incomplete > INCOMPLETE_ABORT_THRESHOLD:
+                        msg = f"連續已超過 {INCOMPLETE_ABORT_THRESHOLD} 檔股票財報資料不完整（最後一檔：{code} {name}，原因：{reject_reason}），已提前中止掃描以保護舊資料。"
+                        print(f"\n🚨 [早期熔斷] {msg}")
+                        with open(abort_reason_file, "w", encoding="utf-8") as f:
+                            f.write(msg)
+                        sys.exit(2)
+                elif eps_data_valid:
+                    consecutive_incomplete = 0
 
             # --- 接下來是原本處理成功的邏輯 (保持原樣) ---
             if reject_reason:
