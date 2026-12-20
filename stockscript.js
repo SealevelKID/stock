@@ -6,6 +6,7 @@ fetch('stock_data.json?t=' + new Date().getTime())
     .then(response => response.json())
     .then(data => {
         stockData = data;
+        renderRelaxationBanner();
         renderTable();
         if (data.last_update) {
             document.getElementById('updateDate').innerText = `最後更新：${data.last_update}`;
@@ -16,7 +17,38 @@ fetch('stock_data.json?t=' + new Date().getTime())
         document.getElementById('stockTable').innerHTML = '<tr><td colspan="3" style="text-align:center; color:red;">無法載入 stock_data.json，請確認 Python 腳本已執行。</td></tr>';
     });
 
+// 🔓 頂部放寬提示列渲染
+const renderRelaxationBanner = () => {
+    const banner = document.getElementById('relaxationBanner');
+    if (!banner) return;
+
+    const info = stockData.relaxation_info;
+    if (!info || !info.enabled) {
+        banner.style.display = 'none';
+        banner.innerHTML = '';
+        return;
+    }
+
+    const addedCount = Array.isArray(info.relaxed_symbols) ? info.relaxed_symbols.length : 0;
+    const rulesText = Array.isArray(info.applied_rules) && info.applied_rules.length > 0
+        ? info.applied_rules.join('、')
+        : '依序放寬單項門檻';
+
+    banner.innerHTML = `
+        <div>
+            <strong>🔓 本期已啟用放寬規則：</strong>
+            一般標準合格 <strong>${info.original_passed_count ?? 0}</strong> 檔（未滿 10 檔），
+            已自動補入 <strong>${addedCount}</strong> 檔（共 <strong>${info.final_passed_count ?? 0}</strong> 檔）。
+        </div>
+        <div style="margin-top: 4px; font-size: 0.85rem;">
+            📌 啟用項目：${rulesText}（列表內已以「🔓 放寬後入選」標示區隔）
+        </div>
+    `;
+    banner.style.display = 'block';
+};
+
 const renderTable = () => {
+
     const stockTableBody = document.querySelector('#stockTable tbody');
     if (!stockTableBody) return;
 
@@ -115,9 +147,11 @@ const renderTable = () => {
         🛑 貼息紅線: <strong>${stock.failed_fill_count || 0}</strong> 次
     </div>
 `;
-        // 🆕 處理敗部復活的視覺效果
+        // 🆕 處理敗部復活與放寬入選的視覺效果
         let trStyle = '';
+        let trClass = '';
         let returningBadge = '';
+        let relaxedBadge = '';
 
         if (stock.is_returning) {
             medals += '<span title="🔄 觀察中 (近期曾跌出榜單)" style="cursor:help; margin-left: 4px;">🔄</span>';
@@ -128,7 +162,16 @@ const renderTable = () => {
                         🔄 觀察中 (近期曾跌出榜單，穩定度歸零重算)
                     </span>
                 </div>`;
+        }
 
+        if (stock.is_relaxed) {
+            trClass = 'relaxed-row';
+            medals += '<span title="🔓 放寬後入選" style="cursor:help; margin-left: 4px;">🔓</span>';
+            const ruleText = stock.relaxed_rule ? `（${stock.relaxed_rule}）` : '';
+            relaxedBadge = `
+                <div style="margin-top: 6px;">
+                    <span class="relaxed-badge">🔓 放寬後入選${ruleText}</span>
+                </div>`;
         }
 
         // 🎁 紀念品 UI 區塊
@@ -193,7 +236,7 @@ const renderTable = () => {
 
         // 🚀 修正：恢復三欄式結構 (名稱 | 按鈕 | 領取金額)
         return `
-            <tr data-symbol="${stock.symbol}" style="${trStyle}">
+            <tr data-symbol="${stock.symbol}" class="${trClass}" style="${trStyle}">
                 <td>
                     <div style="margin-bottom: 6px; font-size: 1.15rem; display: flex; align-items: center;">
                         ${evergreenCrown}
@@ -208,7 +251,9 @@ const renderTable = () => {
                     ${statsHtml} 
                     ${souvenirTag}
                     ${droppedWarning}
-                    ${returningBadge} </td>
+                    ${returningBadge}
+                    ${relaxedBadge} </td>
+
                 <td style="vertical-align: middle; text-align: center;">
                     <button class="dividend-btn" data-symbol="${stock.symbol}" title="點擊查看詳細體檢資料" 
                         style="background: #edf2f7; color: #4a5568; border: 1px solid #e2e8f0; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 0.9rem;">
@@ -487,6 +532,10 @@ if (omniSearchInput && omniSearchResults) {
                     detailInfo = `<span style="color: #4a5568;">現價：${stock.latest_price || '--'} 元 | 殖利率：${stock.dividend_yield_pct || '--'}%</span>`;
                 }
 
+                const relaxedSearchBadge = (!isRejected && stock.is_relaxed)
+                    ? `<span class="relaxed-search-tag" title="${stock.relaxed_rule || '放寬後入選'}">🔓 放寬後入選</span>`
+                    : '';
+
                 return `
     <div style="background: ${bgColor}; border: 1px solid ${borderColor}; padding: 12px 16px; border-radius: 8px; margin-bottom: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.05);">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
@@ -496,7 +545,7 @@ if (omniSearchInput && omniSearchResults) {
                 </a>
             </strong>
                             <span style="font-size: 0.9rem; font-weight: bold; color: ${titleColor};">
-                                ${stock.category_labels.join(' / ')}
+                                ${stock.category_labels.join(' / ')}${relaxedSearchBadge}
                             </span>
                         </div>
                         <div style="font-size: 0.95rem;">
@@ -504,6 +553,7 @@ if (omniSearchInput && omniSearchResults) {
                         </div>
                     </div>
                 `;
+
             }).join('');
             omniSearchResults.innerHTML = html;
         }
