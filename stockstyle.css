@@ -396,3 +396,53 @@ th {
     border-radius: 8px;
     border-left: 5px solid var(--primary-color);
 }
+/* =========================================
+   🔓 自動放寬規則提示列與個股區隔樣式
+   ========================================= */
+.relaxation-banner {
+    margin: 12px 0 14px;
+    padding: 12px 16px;
+    border-radius: 10px;
+    background-color: #fffbeb;
+    border: 1px solid #f59e0b;
+    border-left: 5px solid #d97706;
+    color: #92400e;
+    font-size: 0.92rem;
+    line-height: 1.5;
+    box-shadow: 0 2px 6px rgba(217, 119, 6, 0.08);
+}
+
+.relaxation-banner strong {
+    color: #b45309;
+}
+
+.relaxed-row {
+    background-color: #fffdf5;
+}
+
+.relaxed-row td:first-child {
+    border-left: 4px dashed #f59e0b;
+}
+
+.relaxed-badge {
+    display: inline-block;
+    font-size: 0.8rem;
+    font-weight: bold;
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px dashed #f59e0b;
+    background-color: #fef3c7;
+    color: #b45309;
+}
+
+.relaxed-search-tag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 2px 6px;
+    font-size: 0.8rem;
+    font-weight: bold;
+    border-radius: 4px;
+    border: 1px dashed #f59e0b;
+    background-color: #fef3c7;
+    color: #b45309;
+}
