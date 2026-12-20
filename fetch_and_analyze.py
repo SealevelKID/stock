@@ -189,30 +189,78 @@ def check_listing_years(ticker_obj, target_years=10):
 
 
 def get_eps_history(ticker_obj, years=5):
-    financials = ticker_obj.financials
-    # 若財報為空，主動拋出例外，讓主迴圈的 max_retries 進行退避重試，而不是直接誤殺
-    if financials is None or financials.empty:
+    eps_aliases = [
+        "Basic EPS",
+        "Diluted EPS",
+        "BasicEPS",
+        "DilutedEPS",
+        "Reported EPS",
+        "Normalized Basic EPS",
+        "Normalized Diluted EPS",
+    ]
+    net_income_aliases = [
+        "Net Income",
+        "Net Income Common Stockholders",
+        "Net Income Continuous Operations",
+    ]
+    shares_aliases = [
+        "Basic Average Shares",
+        "Diluted Average Shares",
+    ]
+
+    tables = []
+    for attr in ("financials", "income_stmt"):
+        tbl = getattr(ticker_obj, attr, None)
+        if tbl is not None and not tbl.empty:
+            tables.append(tbl)
+
+    if not tables:
         raise ValueError("Yahoo 財報回傳為空 (可能觸發限流或暫時無回應)")
 
-    if "Basic EPS" in financials.index:
-        eps_row = financials.loc["Basic EPS"]
-    elif "Diluted EPS" in financials.index:
-        eps_row = financials.loc["Diluted EPS"]
-    else:
-        print(f"  ⚠️ [EPS Debug] 財報中找不到 EPS 欄位，現有欄位數: {len(financials.index)}")
-        return None, False
+    def _find_row(tbl, aliases):
+        idx_map = {str(k).strip().lower().replace(" ", ""): k for k in tbl.index}
+        for alias in aliases:
+            key = alias.strip().lower().replace(" ", "")
+            if key in idx_map:
+                return tbl.loc[idx_map[key]]
+        return None
+
+    eps_row = None
+    for tbl in tables:
+        eps_row = _find_row(tbl, eps_aliases)
+        if eps_row is not None and not eps_row.dropna().empty:
+            break
+        eps_row = None
+
+    # 備援：若無直接 EPS 欄位，嘗試以「淨利 ÷ 平均股數」推算
+    if eps_row is None:
+        for tbl in tables:
+            ni_row = _find_row(tbl, net_income_aliases)
+            sh_row = _find_row(tbl, shares_aliases)
+            if ni_row is not None and sh_row is not None:
+                valid_sh = sh_row.replace(0, np.nan)
+                calc_eps = (ni_row / valid_sh).dropna()
+                if not calc_eps.empty:
+                    eps_row = calc_eps
+                    print("  ℹ️ [EPS 備援] 已改用 淨利÷股數 推算歷年 EPS")
+                    break
+
+    if eps_row is None:
+        sample_cols = list(tables[0].index)[:8]
+        print(f"  ⚠️ [EPS Debug] 找不到 EPS 欄位 (共 {len(tables[0].index)} 欄)，前幾欄: {sample_cols}")
+        return None, False, "NO_EPS_FIELD"
 
     eps_data = eps_row.dropna().head(years).astype(float).tolist()
     if not eps_data or len(eps_data) < 4:
         print(f"  ⚠️ [EPS Debug] 有效年報不足 4 年 (僅取得 {len(eps_data)} 年): {eps_data}")
-        return eps_data, False
+        return eps_data, False, "INSUFFICIENT_YEARS"
 
     eps_data.reverse()
     profitable_years = sum(1 for eps in eps_data if eps is not None and eps > 0)
     last_year_profitable = (eps_data[-1] is not None) and (eps_data[-1] > 0)
-    return eps_data, (profitable_years >= 4) and last_year_profitable
-
-
+    is_profitable = (profitable_years >= 4) and last_year_profitable
+    status = "OK" if is_profitable else "LOSS"
+    return eps_data, is_profitable, status
 
 def calculate_beta_and_latest_price(hist_1y, twii_close):
     try:
@@ -644,6 +692,83 @@ def save_progress(filename, data, is_final=False):
     if os.path.exists(tmp_file):
         os.remove(tmp_file)
 
+def apply_relaxation_if_needed(results, trigger_threshold=10, target_min=5):
+    """最終正式合格數 < 10 檔時，依序 防禦型 -> 金融股 -> 成長型 放寬，達 5 檔即停止。"""
+    def _passed_symbols():
+        syms = set()
+        for cat in ("defensive_stocks", "financial_stocks", "growth_stocks"):
+            for s in results.get(cat, []):
+                syms.add(s["symbol"])
+        return syms
+
+    def _total_passed():
+        return (
+            len(results.get("defensive_stocks", []))
+            + len(results.get("financial_stocks", []))
+            + len(results.get("growth_stocks", []))
+        )
+
+    original_count = _total_passed()
+    relax_info = {
+        "enabled": False,
+        "original_passed_count": original_count,
+        "final_passed_count": original_count,
+        "applied_rules": [],
+        "relaxed_symbols": [],
+    }
+
+    cand_pool = results.get("_relaxation_candidates", {})
+
+    if original_count < trigger_threshold:
+        # 嚴格順序：防禦型 -> 金融股 -> 成長型
+        steps = [
+            ("defensive", "defensive_stocks", "防禦型：放寬年線限制"),
+            ("financial", "financial_stocks", "金融股：放寬股息波動限制"),
+            ("growth", "growth_stocks", "成長型：放寬均線多頭排列限制"),
+        ]
+        existing_syms = _passed_symbols()
+
+        for cand_key, target_cat, rule_desc in steps:
+            candidates = sorted(
+                cand_pool.get(cand_key, []),
+                key=lambda x: x.get("dividend_yield_pct", 0) or 0,
+                reverse=True,
+            )
+
+            added_in_this_step = []
+            for cand in candidates:
+                sym = cand["symbol"]
+                if sym in existing_syms:
+                    continue
+                cand["is_relaxed"] = True
+                cand["relaxed_rule"] = rule_desc
+                results[target_cat].append(cand)
+                existing_syms.add(sym)
+                added_in_this_step.append(sym)
+                relax_info["relaxed_symbols"].append(sym)
+
+            if added_in_this_step:
+                relax_info["enabled"] = True
+                relax_info["applied_rules"].append(rule_desc)
+                print(
+                    f"  🔓 [自動放寬] 啟用「{rule_desc}」，補入 {len(added_in_this_step)} 檔：{added_in_this_step}"
+                )
+
+            if _total_passed() >= target_min:
+                break
+
+        if relax_info["relaxed_symbols"]:
+            relaxed_set = set(relax_info["relaxed_symbols"])
+            results["rejected_stocks"] = [
+                r for r in results.get("rejected_stocks", [])
+                if r.get("symbol") not in relaxed_set
+            ]
+
+    relax_info["final_passed_count"] = _total_passed()
+    results["relaxation_info"] = relax_info
+    results.pop("_relaxation_candidates", None)
+    return relax_info
+
 def send_telegram_notification(message):
     # 🆕 直接讀取 GitHub Actions 傳入的環境變數，安全不外洩
     TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -725,7 +850,7 @@ def main():
     temp_filename = "progress_temp.json"
 
 
-    # 🆕 擴充 JSON 結構 (加上 warning_stocks)
+    # 🆕 擴充 JSON 結構 (加上 warning_stocks 與放寬紀錄)
     results = {
         "defensive_stocks": [],
         "growth_stocks": [],
@@ -737,7 +862,20 @@ def main():
         "rejected_stocks": [],
         "last_update": "",
         "last_0050_reminder_month": "",  # 🆕 新增欄位：用來記憶上一次發送 0050 提醒的月份
+        "relaxation_info": {
+            "enabled": False,
+            "original_passed_count": 0,
+            "final_passed_count": 0,
+            "applied_rules": [],
+            "relaxed_symbols": [],
+        },
+        "_relaxation_candidates": {
+            "defensive": [],
+            "financial": [],
+            "growth": [],
+        },
     }
+
 
     history_listed_counts = {}  # 🆕 紀錄歷史上榜次數
     previous_good_stocks = {}  # 🆕 紀錄上週的合格名單
@@ -807,7 +945,12 @@ def main():
             with open(temp_filename, "r", encoding="utf-8") as f:
                 temp_data = json.load(f)
             results = temp_data
+            results.setdefault(
+                "_relaxation_candidates",
+                {"defensive": [], "financial": [], "growth": []},
+            )
             print(f"✅ 接力成功！上半場已處理 {len(results.get('processed_symbols', []))} 檔，繼續處理剩餘股票。")
+
         except Exception as e:
             print(f"⚠️ 讀取暫存檔失敗 ({e})，將從頭掃描全市場。")
 
@@ -892,11 +1035,17 @@ def main():
                         fetch_success = True
                         break
 
-                    eps_data, is_profitable = get_eps_history(ticker_obj, 5)
+                    eps_data, is_profitable, eps_status = get_eps_history(ticker_obj, 5)
                     if not is_profitable:
-                        reject_reason = (
-                            "獲利不穩：過去 5 年內未能達成至少 4 年獲利且去年無虧損"
-                        )
+                        if eps_status == "NO_EPS_FIELD":
+                            reject_reason = "財報缺資料：Yahoo 財報找不到 EPS 欄位 (非確認虧損)"
+                        elif eps_status == "INSUFFICIENT_YEARS":
+                            valid_yrs = len(eps_data) if eps_data else 0
+                            reject_reason = f"財報缺資料：Yahoo 有效年報不足 4 年 (僅取得 {valid_yrs} 年，非確認虧損)"
+                        else:
+                            reject_reason = (
+                                "獲利不穩：過去 5 年內未能達成至少 4 年獲利且去年無虧損"
+                            )
                         fetch_success = True
                         break
 
@@ -968,7 +1117,8 @@ def main():
                     is_financial_holding = code in FINANCIAL_HOLDINGS
 
                     is_defensive_target = beta < 0.8 and dividend_yield > 4.0
-                    if (is_financial_holding or is_defensive_target) and has_volatility:
+                    # 非金控的防禦型標的維持立即淘汰；金控股延後至分類處，以便走完安全檢查後納入金融放寬候選池
+                    if is_defensive_target and not is_financial_holding and has_volatility:
                         reject_reason = "股息發放不穩定（波動過大或曾中斷）"
                         fetch_success = True
                         break
@@ -1141,7 +1291,10 @@ def main():
                         "last_hit_date": now_date.strftime("%Y-%m-%d"),
                         "warning_status": warning_status,
                         "is_returning": is_returning,
+                        "is_relaxed": False,
+                        "relaxed_rule": "",
                     }
+
 
                     # ==========================================
                     # 🛑 全域攔截網：短中期趨勢走弱 (不接刀機制)
@@ -1157,12 +1310,18 @@ def main():
                     # 🚀 分類與攔截網：合格的好股票，若被警示則獨立存放
                     # ==========================================
                     added_to_warning = False  # 用來防止同一檔股票被重複塞入警示清單
+                    cand_pool = results.setdefault(
+                        "_relaxation_candidates",
+                        {"defensive": [], "financial": [], "growth": []},
+                    )
 
                     # 1. 防禦型判定
-                    if beta < 0.8 and dividend_yield > 4.0:
+                    if beta < 0.8 and dividend_yield > 4.0 and not has_volatility:
                         # 防禦型：股價不可嚴重跌破年線 (容許 5% 誤差)
                         if ma_240 and latest_price < (ma_240 * 0.95):
                             reject_reason = "長線趨勢走弱 (股價跌破年線)"
+                            if not warning_status:
+                                cand_pool["defensive"].append(stock_info.copy())
                         else:
                             classified = True
                             if warning_status:
@@ -1186,6 +1345,8 @@ def main():
                                 reject_reason = (
                                     "趨勢未達成長股動能標準 (均線未呈多頭排列)"
                                 )
+                            if not warning_status:
+                                cand_pool["growth"].append(stock_info.copy())
                         else:
                             classified = True
                             if warning_status:
@@ -1197,13 +1358,20 @@ def main():
 
                     # 3. 金融股判定
                     if is_financial_holding:
-                        classified = True
-                        if warning_status:
-                            if not added_to_warning:
-                                results["warning_stocks"].append(stock_info)
-                                added_to_warning = True
+                        if has_volatility:
+                            if not classified:
+                                reject_reason = "股息發放不穩定（波動過大或曾中斷）"
+                            if not warning_status:
+                                cand_pool["financial"].append(stock_info.copy())
                         else:
-                            results["financial_stocks"].append(stock_info)
+                            classified = True
+                            if warning_status:
+                                if not added_to_warning:
+                                    results["warning_stocks"].append(stock_info)
+                                    added_to_warning = True
+                            else:
+                                results["financial_stocks"].append(stock_info)
+
 
                     # 4. 未分類處理
                     if not classified:
@@ -1368,18 +1536,40 @@ def main():
         send_telegram_notification(report_msg)
         return
 
-    # 🌕 週日下半場或全市場模式：執行最終防呆並正式覆寫
+    # 🌕 週日下半場或全市場模式：未滿 10 檔啟動放寬（達 5 檔即停），再執行最終防呆並正式覆寫
+    relax_info = apply_relaxation_if_needed(results, trigger_threshold=10, target_min=5)
+
+    # 放寬後重算各類統計數
+    def_cnt = len(results["defensive_stocks"])
+    gro_cnt = len(results["growth_stocks"])
+    fin_cnt = len(results["financial_stocks"])
+    total_passed = def_cnt + gro_cnt + fin_cnt
+    total_rejected = len(results["rejected_stocks"])
+
     save_progress(output_filename, results, is_final=True)
 
     # 正式存檔成功後，清理上半場暫存檔
     if os.path.exists(temp_filename):
         os.remove(temp_filename)
 
+    relax_notice = ""
+    if relax_info["enabled"]:
+        rules_str = "、".join(relax_info["applied_rules"])
+        relax_notice = (
+            f"\n🔓 <b>已啟用放寬規則</b>：原 {relax_info['original_passed_count']} 檔 → "
+            f"補入 {len(relax_info['relaxed_symbols'])} 檔（共 {total_passed} 檔）\n"
+            f"📌 啟用項目：{rules_str}"
+        )
+
     print("\n" + "=" * 50)
     print("📊 [v2.0 執行統計報告]")
     print(f"📦 本次進度：共抓 {processed_total} / {full_market_total} 檔")
     print(f"⏱️ 總耗時：{mins} 分 {secs} 秒")
     print(f"✅ 成功收錄資優生總數：{total_passed} 檔 (防禦 {def_cnt} / 成長 {gro_cnt} / 金融 {fin_cnt})")
+    if relax_info["enabled"]:
+        print(
+            f"🔓 已啟用放寬規則：原 {relax_info['original_passed_count']} 檔 → 補入 {len(relax_info['relaxed_symbols'])} 檔（{'、'.join(relax_info['applied_rules'])}）"
+        )
     print(f"❌ 因未達標而淘汰總數：{total_rejected} 檔")
     print("=" * 50)
 
@@ -1388,12 +1578,14 @@ def main():
         f"📦 總進度：共抓 {processed_total} / {full_market_total} 檔\n"
         f"✅ 總過關數：{total_passed} 檔 (防禦 {def_cnt} / 成長 {gro_cnt} / 金融 {fin_cnt})\n"
         f"⚠️ 警示觀察：{warn_cnt} 檔\n"
-        f"❌ 淘汰總數：{total_rejected} 檔\n"
+        f"❌ 淘汰總數：{total_rejected} 檔"
+        f"{relax_notice}\n"
         f"⏱️ 本次耗時：{mins} 分 {secs} 秒\n"
         f"💾 正式資料已更新並準備部署網頁！"
         f"{reminder_text}"
     )
     send_telegram_notification(report_msg)
+
 
 if __name__ == "__main__":
     main()
